@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Kill language servers under Claude Code sessions that have been idle too long.
+
+usage: reap-idle-lsps [--idle-minutes N] [--dry-run] [--session PID]
+
+Claude Code starts a fresh server on the session's next LSP request, so a kill costs only a reload.
+"""
+import argparse, glob, json, os, signal, sys, time
+
+SESSIONS = os.path.expanduser("~/.claude/sessions")
+LSP_MARKERS = ("typescript-language-server", "pyright-langserver", "jdtls")
+
+
+def read(path, mode="r"):
+    try:
+        with open(path, mode) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def stat_fields(pid):
+    s = read(f"/proc/{pid}/stat")
+    return s[s.rindex(")") + 2:].split() if s else None
+
+
+def cmdline(pid):
+    raw = read(f"/proc/{pid}/cmdline", "rb")
+    return raw.replace(b"\0", b" ").decode(errors="replace").strip() if raw else ""
+
+
+def pss_mb(pid):
+    for line in (read(f"/proc/{pid}/smaps_rollup") or "").splitlines():
+        if line.startswith("Pss:"):
+            return int(line.split()[1]) // 1024
+    return 0
+
+
+def children_map():
+    kids = {}
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            f = stat_fields(p)
+            if f:
+                kids.setdefault(int(f[1]), []).append(int(p))
+    return kids
+
+
+def tree(pid, kids):
+    out, stack = [], [pid]
+    while stack:
+        p = stack.pop()
+        out.append(p)
+        stack.extend(kids.get(p, []))
+    return out
+
+
+def idle_sessions(idle_s):
+    now = time.time()
+    for path in glob.glob(f"{SESSIONS}/*.json"):
+        try:
+            d = json.loads(read(path) or "")
+            pid = int(d["pid"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        f = stat_fields(pid)
+        # A session file outlives its process; the recorded start time proves the PID is still it.
+        if not f or f[19] != str(d.get("procStart")):
+            continue
+        since = (d.get("statusUpdatedAt") or d.get("updatedAt") or 0) / 1000
+        if d.get("status") == "idle" and now - since >= idle_s:
+            yield pid, d.get("name") or d.get("sessionId", "?"), (now - since) / 60
+
+
+def kill_tree(pids):
+    for p in reversed(pids):
+        try:
+            os.kill(p, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + 5
+    while time.time() < deadline and any(stat_fields(p) for p in pids):
+        time.sleep(0.2)
+    for p in pids:
+        if stat_fields(p):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--idle-minutes", type=int, default=60)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--session", type=int, metavar="PID", help="only this session process")
+    a = ap.parse_args()
+
+    kids = children_map()
+    freed = 0
+    for spid, name, idle_min in idle_sessions(a.idle_minutes * 60):
+        if a.session and spid != a.session:
+            continue
+        for child in kids.get(spid, []):
+            cmd = cmdline(child)
+            if not any(m in cmd for m in LSP_MARKERS):
+                continue
+            pids = tree(child, kids)
+            mb = sum(pss_mb(p) for p in pids)
+            if not a.dry_run:
+                kill_tree(pids)
+                freed += mb
+            print(f"{'would kill' if a.dry_run else 'killed'} LSP {child} ({len(pids)} procs, {mb} MB PSS) "
+                  f"under session {spid} '{name}', idle {idle_min:.0f} min: {cmd[:120]}")
+    if freed:
+        print(f"freed ~{freed} MB")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

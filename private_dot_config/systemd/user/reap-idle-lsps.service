@@ -1,0 +1,6 @@
+[Unit]
+Description=Kill language servers under Claude Code sessions idle for over an hour
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/reap-idle-lsps --idle-minutes 60
