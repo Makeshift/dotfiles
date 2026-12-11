@@ -1,0 +1,10 @@
+[Unit]
+Description=Run claude-cleanup every evening
+
+[Timer]
+OnCalendar=*-*-* 19:43
+Persistent=true
+Unit=claude-cleanup.service
+
+[Install]
+WantedBy=timers.target

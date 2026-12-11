@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# desc: Nightly cleanup of what Claude sessions leave behind: idle worktrees, then stale work files.
+# usage: claude-cleanup [--dry-run]   (logs to ~/echobox/claude-local/cleanup.log)
+set -uo pipefail
+
+# The systemd user manager's PATH lacks ~/bin, ~/.local/bin and mise.
+export PATH="$HOME/bin:$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+
+log=$HOME/echobox/claude-local/cleanup.log
+mkdir -p "${log%/*}"
+rc=0
+{
+  echo "=== $(date -Is) claude-cleanup $*"
+  claude-cleanup-worktrees "$@" || { echo "claude-cleanup-worktrees exited $?"; rc=1; }
+  claude-cleanup-workfiles "$@" || { echo "claude-cleanup-workfiles exited $?"; rc=1; }
+} 2>&1 | tee -a "$log"
+exit $rc

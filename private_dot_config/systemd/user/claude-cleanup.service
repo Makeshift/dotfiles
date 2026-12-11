@@ -1,0 +1,7 @@
+[Unit]
+Description=Remove idle Claude worktrees and expire stale Claude work files
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/claude-cleanup
+TimeoutStartSec=1h

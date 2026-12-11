@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Mark and later delete work files that Claude sessions left outside any repository.
+
+usage: claude-cleanup-workfiles [--dry-run]
+
+Each entry directly under a work root ($CLAUDE_CLEANUP_WORK_ROOTS, default ~/echobox/claude-local/work) that
+a session active today or yesterday named in a tool call is a candidate. One untouched for 48 hours goes to a
+headless Claude for a keep-or-drop verdict; a drop renames it with the suffix .deletion_candidate. A candidate
+untouched for 96 hours after that is deleted, and one modified meanwhile gets its name back. State lives in
+~/echobox/claude-local/workfiles.txt. Files written outside both the work roots and any repository are only
+listed, never touched.
+"""
+
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+ROOTS = [Path(p) for p in os.environ.get("CLAUDE_CLEANUP_WORK_ROOTS", str(HOME / "echobox/claude-local/work")).split()]
+STATE = HOME / "echobox/claude-local/workfiles.txt"
+PROJECTS = HOME / ".claude/projects"
+SESSIONS = HOME / ".claude/sessions"
+SUFFIX = ".deletion_candidate"
+UNTOUCHED_BEFORE_MARK = 48 * 3600
+MARKED_BEFORE_DELETE = 96 * 3600
+# Renaming touches the entry's ctime and its parent, not its contents; allow for clock skew only.
+UNMARK_SLACK = 60
+MODEL = os.environ.get("CLAUDE_CLEANUP_MODEL", "sonnet")
+WRITE_TOOLS = {"Write", "Edit", "NotebookEdit"}
+IGNORED_PREFIXES = [HOME / ".claude", Path("/tmp"), Path("/proc"), Path("/dev")]
+
+DRY = "--dry-run" in sys.argv[1:]
+NOW = time.time()
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def newest_mtime(path: Path) -> float:
+    """Newest mtime of the path and everything beneath it, without following symlinks."""
+    newest = path.lstat().st_mtime
+    if path.is_dir() and not path.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(path):
+            for name in dirnames + filenames:
+                try:
+                    newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
+                except OSError:
+                    pass
+    return newest
+
+
+def size_and_listing(path: Path, limit: int = 40) -> tuple[int, int, list[str]]:
+    if not path.is_dir() or path.is_symlink():
+        st = path.lstat()
+        return st.st_size, 1, []
+    entries = []
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            p = Path(dirpath, name)
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            total += st.st_size
+            entries.append((st.st_mtime, st.st_size, p.relative_to(path)))
+    entries.sort(reverse=True)
+    listing = [f"{rel}  {sz}B  {fmt_time(mt)}" for mt, sz, rel in entries[:limit]]
+    return total, len(entries), listing
+
+
+def fmt_time(epoch: float) -> str:
+    return dt.datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="minutes")
+
+
+def process_cwds() -> list[str]:
+    cwds = []
+    for proc in Path("/proc").iterdir():
+        if proc.name.isdigit():
+            try:
+                cwds.append(os.readlink(proc / "cwd"))
+            except OSError:
+                pass
+    return cwds
+
+
+def in_use(path: Path, cwds: list[str]) -> bool:
+    p = str(path)
+    return any(c == p or c.startswith(p + "/") for c in cwds)
+
+
+def git_toplevel(path: Path) -> str | None:
+    probe = path if path.is_dir() else path.parent
+    while not probe.exists():
+        probe = probe.parent
+    r = subprocess.run(["git", "-C", str(probe), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+# ---------------------------------------------------------------- state
+
+
+def load_state() -> dict[str, dict]:
+    state = {}
+    if STATE.exists():
+        for line in STATE.read_text().splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                state[parts[2]] = {"iso": parts[0], "epoch": float(parts[1]), "reason": parts[3] if len(parts) > 3 else ""}
+    return state
+
+
+def save_state(state: dict[str, dict]) -> None:
+    if DRY:
+        return
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text("".join(f"{v['iso']}\t{int(v['epoch'])}\t{k}\t{v['reason']}\n" for k, v in sorted(state.items())))
+    tmp.replace(STATE)
+
+
+def expire_candidates(state: dict[str, dict]) -> None:
+    """Delete candidates marked long enough ago, and restore any that were used after marking."""
+    for root in ROOTS:
+        if root.is_dir():
+            for p in root.iterdir():
+                if p.name.endswith(SUFFIX) and str(p) not in state:
+                    log(f"found unrecorded candidate {p}; its 96h clock starts now")
+                    state[str(p)] = {"iso": fmt_time(NOW), "epoch": NOW, "reason": "found already marked"}
+    for key in list(state):
+        entry, path = state[key], Path(key)
+        if not path.exists() and not path.is_symlink():
+            log(f"forget  {path}: no longer exists")
+            del state[key]
+            continue
+        original = Path(key[: -len(SUFFIX)])
+        if newest_mtime(path) > entry["epoch"] + UNMARK_SLACK:
+            if original.exists():
+                log(f"keep    {path}: modified after marking, but {original} exists again so the name stays")
+                continue
+            log(f"UNMARK  {path}: modified after marking{' (dry-run)' if DRY else ''}")
+            if not DRY:
+                path.rename(original)
+                del state[key]
+            continue
+        age = NOW - entry["epoch"]
+        if age < MARKED_BEFORE_DELETE:
+            log(f"wait    {path}: marked {age / 3600:.0f}h ago")
+            continue
+        log(f"DELETE  {path}: marked {age / 3600:.0f}h ago ({entry['reason']}){' (dry-run)' if DRY else ''}")
+        if not DRY:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            del state[key]
+
+
+# ---------------------------------------------------------------- sessions
+
+
+def recent_transcripts() -> list[Path]:
+    midnight_yesterday = (dt.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+                          - dt.timedelta(days=1)).timestamp()
+    return sorted(p for p in PROJECTS.glob("*/*.jsonl") if p.stat().st_mtime >= midnight_yesterday)
+
+
+def text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+    return ""
+
+
+def live_sessions() -> dict[str, dict]:
+    live = {}
+    for f in SESSIONS.glob("*.json"):
+        try:
+            data = json.loads(f.read_text())
+            os.kill(int(data["pid"]), 0)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+        live[data.get("sessionId", "")] = data
+    return live
+
+
+def unit_patterns() -> list[tuple[Path, re.Pattern]]:
+    pats = []
+    for root in ROOTS:
+        rel = str(root.relative_to(HOME)) if root.is_relative_to(HOME) else None
+        forms = [re.escape(str(root))]
+        if rel:
+            forms += [r"~/" + re.escape(rel), r"\$HOME/" + re.escape(rel), r"\$\{HOME\}/" + re.escape(rel)]
+        pats.append((root, re.compile(r"(?:" + "|".join(forms) + r")/([^/\s'\"`;|&()<>$*,\\]+)")))
+    return pats
+
+
+def scan_session(transcript: Path, patterns) -> dict:
+    sid = transcript.stem
+    info = {"session_id": sid, "transcript": str(transcript), "title": "", "first_prompt": "", "last_prompt": "",
+            "last_assistant_text": "", "last_activity": "", "units": set(), "written_elsewhere": set()}
+    files = [transcript] + sorted((transcript.parent / sid).glob("**/*.jsonl"))
+    for f in files:
+        top = f == transcript
+        with f.open(errors="replace") as fh:
+            for line in fh:
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if top:
+                    if e.get("type") == "ai-title":
+                        info["title"] = e.get("aiTitle", "")
+                    elif e.get("type") == "custom-title":
+                        info["title"] = e.get("customTitle", info["title"])
+                    if e.get("timestamp"):
+                        info["last_activity"] = max(info["last_activity"], e["timestamp"])
+                    if e.get("type") == "user" and (e.get("origin") or {}).get("kind") == "human":
+                        t = text_of(e.get("message", {}).get("content"))[:500]
+                        info["first_prompt"] = info["first_prompt"] or t
+                        info["last_prompt"] = t
+                if e.get("type") != "assistant":
+                    continue
+                for c in e.get("message", {}).get("content", []) or []:
+                    if not isinstance(c, dict):
+                        continue
+                    if top and c.get("type") == "text" and c.get("text", "").strip():
+                        info["last_assistant_text"] = c["text"][:1500]
+                    if c.get("type") != "tool_use":
+                        continue
+                    blob = json.dumps(c.get("input", {}))
+                    for root, pat in patterns:
+                        for m in pat.finditer(blob.replace("\\/", "/")):
+                            name = m.group(1)
+                            if name not in (".", "..") and not name.endswith(SUFFIX):
+                                info["units"].add(str(root / name))
+                    if c.get("name") in WRITE_TOOLS:
+                        fp = (c.get("input") or {}).get("file_path") or (c.get("input") or {}).get("notebook_path")
+                        if fp:
+                            info["written_elsewhere"].add(fp)
+    return info
+
+
+def ticket_status(key: str, cache: dict[str, str]) -> str:
+    if key not in cache:
+        try:
+            r = subprocess.run(["acli", "jira", "workitem", "view", key, "--fields", "status", "--json"],
+                               capture_output=True, text=True, timeout=60)
+            cache[key] = json.loads(r.stdout)["fields"]["status"]["name"] if r.returncode == 0 else "unknown"
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            cache[key] = "unknown"
+    return cache[key]
+
+
+# ---------------------------------------------------------------- verdicts
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"decisions": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "keep": {"type": "boolean"}, "reason": {"type": "string"}},
+        "required": ["path", "keep", "reason"]}}},
+    "required": ["decisions"],
+}
+
+PROMPT = """You are deciding which of Connor's Claude Code work files can be scheduled for deletion.
+
+Each candidate below is a file or directory under a work root that Claude sessions use for plans, notes, helper
+scripts, query files and logs that must outlive a session. None has been modified for at least 48 hours. A
+candidate you drop is renamed with a .deletion_candidate suffix and deleted 96 hours later unless someone touches
+it, so a wrong drop is recoverable for four days but a wrong keep only costs disk.
+
+Drop a candidate only when both hold:
+1. The sessions that used it look finished: the work landed (PR merged, ticket Done or closed, question answered,
+   final report given), or was abandoned or superseded, and nothing says it will resume.
+2. What remains is unlikely to be needed again: scratch output, logs, downloaded dumps, one-off probe scripts,
+   intermediate results already summarised elsewhere.
+
+Keep it when any of these hold: a referencing ticket is still open (To Do, In Progress, Blocked, In Review); a
+session's last messages wait on Connor, a deploy, a date or a follow-up; it holds a plan, design, runbook,
+decision record, measurement baseline, reusable script or watch that a later step or another session would
+read; or you cannot tell. You may Read, Glob and Grep the candidates and the session transcripts to check, but
+be brief: look only where the summary leaves the answer open.
+
+Return one decision per candidate, using its exact path, with a one-sentence reason naming the evidence.
+
+Candidates and the sessions that used them, as JSON:
+"""
+
+
+def ask_claude(candidates: list[dict]) -> dict[str, dict]:
+    cmd = ["claude", "-p", "--model", MODEL, "--no-session-persistence", "--output-format", "json",
+           "--json-schema", json.dumps(SCHEMA), "--setting-sources", "", "--strict-mcp-config",
+           "--disable-slash-commands", "--tools", "Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep",
+           "--permission-mode", "dontAsk", "--max-budget-usd", os.environ.get("CLAUDE_CLEANUP_BUDGET_USD", "3")]
+    for d in [*ROOTS, PROJECTS]:
+        cmd += ["--add-dir", str(d)]
+    r = subprocess.run(cmd, input=PROMPT + json.dumps(candidates, indent=1), capture_output=True, text=True,
+                       timeout=1800, cwd=str(ROOTS[0]))
+    try:
+        out = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        raise SystemExit(f"claude -p exited {r.returncode} without JSON: {r.stdout[-2000:]} {r.stderr[-2000:]}")
+    if out.get("is_error") or not out.get("structured_output"):
+        raise SystemExit(f"claude -p failed: {json.dumps(out)[:3000]}")
+    log(f"verdicts from {MODEL}: cost ${out.get('total_cost_usd', 0):.2f}, {out.get('num_turns', '?')} turns")
+    return {d["path"]: d for d in out["structured_output"]["decisions"]}
+
+
+# ---------------------------------------------------------------- main
+
+
+def main() -> None:
+    state = load_state()
+    expire_candidates(state)
+    save_state(state)
+
+    patterns = unit_patterns()
+    live = live_sessions()
+    cwds = process_cwds()
+    sessions = [scan_session(t, patterns) for t in recent_transcripts()]
+    log(f"sessions active since yesterday: {len(sessions)}")
+
+    by_unit: dict[str, list[dict]] = {}
+    elsewhere: set[str] = set()
+    for s in sessions:
+        for u in s["units"]:
+            by_unit.setdefault(u, []).append(s)
+        elsewhere |= s["written_elsewhere"]
+
+    tickets: dict[str, str] = {}
+    candidates = []
+    for unit in sorted(by_unit):
+        path = Path(unit)
+        if not path.exists() and not path.is_symlink():
+            continue
+        if path.is_dir() and any(path.glob("**/.git")):
+            log(f"keep    {path}: holds a git checkout, which the worktree cleanup owns")
+            continue
+        if in_use(path, cwds):
+            log(f"keep    {path}: a running process has its working directory here")
+            continue
+        newest = newest_mtime(path)
+        if NOW - newest < UNTOUCHED_BEFORE_MARK:
+            log(f"keep    {path}: modified {(NOW - newest) / 3600:.0f}h ago")
+            continue
+        size, count, listing = size_and_listing(path)
+        refs = by_unit[unit]
+        keys = sorted(set(re.findall(r"CAST-\d+", " ".join(
+            [path.name] + [r["title"] + " " + r["first_prompt"] + " " + r["last_assistant_text"] for r in refs]),
+            flags=re.I)))
+        candidates.append({
+            "path": unit,
+            "kind": "directory" if path.is_dir() else "file",
+            "last_modified": fmt_time(newest),
+            "size_bytes": size,
+            "file_count": count,
+            "newest_files": listing,
+            "tickets": {k.upper(): ticket_status(k.upper(), tickets) for k in keys},
+            "sessions": [{
+                "session_id": r["session_id"], "transcript": r["transcript"], "title": r["title"],
+                "process_running": r["session_id"] in live,
+                "last_activity": r["last_activity"], "first_prompt": r["first_prompt"],
+                "last_prompt": r["last_prompt"], "last_assistant_text": r["last_assistant_text"],
+            } for r in refs],
+        })
+
+    for f in sorted(elsewhere):
+        p = Path(f).expanduser()
+        if not p.exists() or any(p.is_relative_to(r) for r in ROOTS + IGNORED_PREFIXES):
+            continue
+        if git_toplevel(p) is None:
+            log(f"note    {p}: written by a recent session outside any repository and work root; left alone")
+
+    if not candidates:
+        log("no work files old enough to judge")
+        return
+    verdicts = ask_claude(candidates)
+    for c in candidates:
+        path = Path(c["path"])
+        v = verdicts.get(c["path"])
+        if v is None:
+            log(f"keep    {path}: no verdict returned")
+            continue
+        if v["keep"]:
+            log(f"keep    {path}: {v['reason']}")
+            continue
+        # Re-check: a session may have written to it while the verdict was being made.
+        if NOW - newest_mtime(path) < UNTOUCHED_BEFORE_MARK or not path.exists():
+            log(f"keep    {path}: changed while judging")
+            continue
+        target = path.with_name(path.name + SUFFIX)
+        if target.exists():
+            log(f"keep    {path}: {target} already exists")
+            continue
+        log(f"MARK    {path}: {v['reason']}{' (dry-run)' if DRY else ''}")
+        if not DRY:
+            path.rename(target)
+            state[str(target)] = {"iso": fmt_time(time.time()), "epoch": time.time(),
+                                  "reason": v["reason"].replace("\t", " ").replace("\n", " ")}
+    save_state(state)
+
+
+if __name__ == "__main__":
+    main()
