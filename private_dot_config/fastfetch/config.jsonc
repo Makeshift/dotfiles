@@ -1,5 +1,9 @@
 {
   "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/master/doc/json_schema.json",
+  "logo": {
+    // Above the output on narrow terminals, such as a phone in portrait, so wrapped lines can't break it.
+    "position": "auto"
+  },
   "general": {
     "preload": {
       // Returning nil skips a module, so an empty list hides its heading and a short one prints fewer lines.
