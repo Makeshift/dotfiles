@@ -6,9 +6,10 @@ _fastfetch=$HOME/.local/share/mise/installs/github-fastfetch-cli-fastfetch/lates
 if [[ -o interactive && -t 1 && $TERM_PROGRAM != vscode && -n $_fastfetch ]] &&
   [[ -n $SSH_CONNECTION || -n $TMUX ]] &&
   [[ -z $TMUX || $(tmux display-message -p -t "$TMUX_PANE" '#{window_panes}') == 1 ]]; then
-  # The config's "auto" position only moves the logo up below 79 columns; long lines still wrap under it up to 100.
+  # The full logo leaves long lines wrapping under it below 100 columns; the config's "auto" position still
+  # moves the small one up when it leaves too little room.
   if (( COLUMNS < 100 )); then
-    "$_fastfetch" --logo-position top
+    "$_fastfetch" --logo ubuntu_small
   else
     "$_fastfetch"
   fi
