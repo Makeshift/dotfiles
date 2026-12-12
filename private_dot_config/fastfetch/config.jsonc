@@ -1,5 +1,11 @@
 {
   "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/master/doc/json_schema.json",
+  "general": {
+    "preload": {
+      // Returning nil skips a module, so an empty list hides its heading and a short one prints fewer lines.
+      "lua": "lists = {}; function store(name, text) local t = {}; for l in text:gmatch('[^\\n]+') do t[#t + 1] = l end; lists[name] = t; if #t > 0 then return '' end end; function item(name, i) local l = lists[name] and lists[name][i]; if l then return '  ' .. l end end"
+    }
+  },
   "modules": [
     "title",
     "separator",
@@ -28,18 +34,26 @@
     // "battery",
     // "poweradapter",
     // "locale",
+    // A module prints one line, and a newline in its output breaks the logo's layout, so each script's
+    // lines are stored in Lua by its Command module and printed one per Custom module.
     {
       "type": "command",
       "key": "Timers",
-      "text": "~/.config/fastfetch/next-timers.sh"
+      "text": "~/.config/fastfetch/next-timers.sh",
+      "format": "lua:return store('timers', (...).result)"
     },
+    { "type": "custom", "format": "lua:return item('timers', 1)" },
+    { "type": "custom", "format": "lua:return item('timers', 2)" },
+    { "type": "custom", "format": "lua:return item('timers', 3)" },
     {
-      "type": "top",
-      "processes": 3,
-      // At login CPU is idle, so a CPU sort just lists PIDs 1-3; memory alone also skips the 250 ms sample.
-      "sort": "memory",
-      "showTypes": ["memory"]
+      "type": "command",
+      "key": "Top memory",
+      "text": "~/.config/fastfetch/top-memory.sh",
+      "format": "lua:return store('top', (...).result)"
     },
+    { "type": "custom", "format": "lua:return item('top', 1)" },
+    { "type": "custom", "format": "lua:return item('top', 2)" },
+    { "type": "custom", "format": "lua:return item('top', 3)" },
     "break",
     // "colors"
   ]

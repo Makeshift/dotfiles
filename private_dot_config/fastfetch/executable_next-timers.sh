@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prints the next three systemd user timers to fire, as "name in N minutes/hours/days", for fastfetch's Command module.
+# Prints the next three systemd user timers to fire, one "name in N minutes/hours/days" per line, for fastfetch's Command module.
 systemctl --user list-timers --output=json --no-pager 2>/dev/null |
   gawk -v now="$(date +%s)" -v limit=3 '
     function unit(n, word) { return n " " word (n == 1 ? "" : "s") }
@@ -11,8 +11,6 @@ systemctl --user list-timers --output=json --no-pager 2>/dev/null |
       else if (mins < 60) when = "in " unit(mins, "minute")
       else if (hours < 24) when = "in " unit(hours, "hour")
       else when = "in " unit(int(hours / 24 + 0.5), "day")
-      out = out sep u[1] " " when
-      sep = ", "
+      print u[1] " " when
       if (++n == limit) exit
-    }
-    END { print out }'
+    }'
