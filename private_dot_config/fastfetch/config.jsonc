@@ -28,6 +28,18 @@
     // "battery",
     // "poweradapter",
     // "locale",
+    {
+      "type": "command",
+      "key": "Timers",
+      "text": "~/.config/fastfetch/next-timers.sh"
+    },
+    {
+      "type": "top",
+      "processes": 3,
+      // At login CPU is idle, so a CPU sort just lists PIDs 1-3; memory alone also skips the 250 ms sample.
+      "sort": "memory",
+      "showTypes": ["memory"]
+    },
     "break",
     // "colors"
   ]

@@ -1,11 +1,14 @@
 #!/usr/bin/env zsh
 # System summary on SSH logins and new tmux windows (not splits). It sits above instant prompt, which
 # captures any console output printed after it and warns about it.
-if [[ -o interactive && -t 1 && $TERM_PROGRAM != vscode ]] && (( $+commands[fastfetch] )) &&
+_fastfetch=$HOME/.local/share/mise/installs/github-fastfetch-cli-fastfetch/latest/usr/bin/fastfetch
+[[ -x $_fastfetch ]] || _fastfetch=${commands[fastfetch]}
+if [[ -o interactive && -t 1 && $TERM_PROGRAM != vscode && -n $_fastfetch ]] &&
   [[ -n $SSH_CONNECTION || -n $TMUX ]] &&
   [[ -z $TMUX || $(tmux display-message -p -t "$TMUX_PANE" '#{window_panes}') == 1 ]]; then
-  fastfetch
+  "$_fastfetch"
 fi
+unset _fastfetch
 
 # Enable Powerlevel10k instant prompt. Should stay close to the top of ~/.zshrc.
 # Initialization code that may require console input (password prompts, [y/n]

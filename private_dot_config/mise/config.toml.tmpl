@@ -24,6 +24,8 @@ uv = "latest"
 direnv = "latest"
 # LD_PRELOADed by shellrc.d/08_stderred. Pinned: mise hides releases younger than 24h from "latest".
 "github:Makeshift/stderred" = "1.1.1"
+# .zshrc runs it by install path, before mise is on PATH; apt's lags years behind.
+"github:fastfetch-cli/fastfetch" = "latest"
 # Claude Code starts these language servers by name; bdata backs the Bright Data skills.
 node = "24"
 "npm:bash-language-server" = "latest"
