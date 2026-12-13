@@ -15,12 +15,24 @@ yarn config set -H npmScopes.ebx-auth.npmAuthToken "$CODEARTIFACT_AUTH_TOKEN" ||
 yarn config set -H npmScopes.ebx-core.npmAuthToken "$CODEARTIFACT_AUTH_TOKEN" || true
 sca_token="$(aws --profile shared-code-artifacts ecr get-login-password --region eu-west-1)"
 echo "$sca_token" | helm registry login --username AWS --password-stdin 060610571733.dkr.ecr.eu-west-1.amazonaws.com || true
+# Docker Desktop's Windows credential store rejects secrets over 2560 bytes, which ECR tokens exceed,
+# so ECR registries use docker-credential-ecr-profile instead of docker login.
+ecr_found="$(mktemp)"
 for profile in $(aws configure list-profiles); do
   (
-  account_id="$(aws --profile $profile sts get-caller-identity | jq -r '.Account')"
-  aws --profile $profile ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin $account_id.dkr.ecr.eu-west-1.amazonaws.com || true
+  account_id="$(aws --profile "$profile" sts get-caller-identity --query Account --output text 2>/dev/null)" || exit 0
+  aws --profile "$profile" ecr get-authorization-token --region eu-west-1 >/dev/null 2>&1 && echo "$account_id $profile" >>"$ecr_found"
   ) &
 done
 wait
+sort -k1,1 -k2,2 "$ecr_found" | sort -u -k1,1 >"$HOME/.docker/ecr-profiles"
+rm -f "$ecr_found"
+docker_config="$HOME/.docker/config.json"
+jq --rawfile map "$HOME/.docker/ecr-profiles" '
+  ($map | split("\n") | map(select(. != "") | split(" ")[0] + ".dkr.ecr.eu-west-1.amazonaws.com")) as $registries
+  | .credHelpers = ((.credHelpers // {}) + ($registries | map({(.): "ecr-profile"}) | add // {}))
+  | .auths = ((.auths // {}) | with_entries(select(.key as $k | $registries | index($k) | not)))
+' "$docker_config" >"$docker_config.tmp" && mv "$docker_config.tmp" "$docker_config"
+echo "Docker uses docker-credential-ecr-profile for $(wc -l <"$HOME/.docker/ecr-profiles") ECR registries."
 echo "CodeArtifact token will be loaded into freshly opened terminals."
 echo 'If you need a valid CodeArtifact token in this terminal, run "$(cat $HOME/.aws/codeartifact-token)"'
