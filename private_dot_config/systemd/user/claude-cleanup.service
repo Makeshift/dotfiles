@@ -1,0 +1,12 @@
+[Unit]
+Description=Free disk from Claude session leftovers, after a successful claude-config backup
+# Started by OnSuccess= in claude-config-sync.service; claude-cleanup also checks the backup itself.
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/bin/claude-cleanup --verbose
+# Backstop for a hang the script's own 2 h alarm doesn't catch.
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle

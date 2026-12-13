@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""Free disk from what Claude sessions leave behind, on last-modified and session-activity rules.
+
+usage: claude-cleanup [--dry-run] [-v]   run once (systemd starts it after a successful claude-config backup);
+                                          -v prints a progress heartbeat to stderr
+       claude-cleanup --pending     list paths due for deletion or held back, changing nothing
+
+Design: ~/echobox/claude-local/work/claude-cleanup/DESIGN.md. A path expires its kind's TTL after its last
+activity: its newest mtime (dependency folders excluded), the last time a session's cwd or tool call named it,
+or now while a process or live session uses it. It is deleted only when two runs at least 20 hours apart both
+found it expired. Nothing is renamed. A folder holding unpushed git work, or a .cleanup-keep file, is kept.
+Telegram is sent only on failure.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import traceback
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+HOUR = 3600
+DAY = 24 * HOUR
+TTL = {"deps": DAY, "scratch": 3 * DAY, "runner": 7 * DAY, "work": 14 * DAY}
+CONFIRM_GAP = 20 * HOUR
+MAX_RUNTIME = 2 * HOUR
+BACKUP_MAX_AGE = 2 * HOUR
+PIN = ".cleanup-keep"
+DEP_NAMES = {"node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".terraform", ".gradle"}
+RUNNER_ID = re.compile(r"^cse_[A-Za-z0-9]+$")
+
+
+@dataclass
+class Config:
+    home: Path
+    work: Path
+    runner_sessions: Path
+    scratch_root: Path
+    projects: Path
+    state_path: Path
+    deleted_path: Path
+    log_path: Path
+    now: float
+    # Working directories of live processes; None reads /proc.
+    cwds: list[str] | None = None
+    log_lines: list[str] = field(default_factory=list)
+
+    @classmethod
+    def for_home(cls, home: Path, now: float | None = None, scratch_root: Path | None = None,
+                 cwds: list[str] | None = None) -> "Config":
+        local = home / "echobox/claude-local"
+        return cls(home=home, work=local / "work", runner_sessions=home / "echobox/claude-runners/workspaces/_sessions",
+                   scratch_root=scratch_root or Path(f"/tmp/claude-{os.getuid()}"), projects=home / ".claude/projects",
+                   state_path=local / "cleanup-state.json", deleted_path=local / "cleanup-deleted.tsv",
+                   log_path=local / "cleanup.log", now=time.time() if now is None else now, cwds=cwds)
+
+
+@dataclass
+class Unit:
+    path: Path
+    kind: str
+    activity: float
+
+
+VERBOSE = False
+
+
+def stamp() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def log(cfg: Config, msg: str) -> None:
+    line = f"{stamp()} {msg}"
+    print(line, flush=True)
+    cfg.log_lines.append(line)
+
+
+def progress(msg: str) -> None:
+    """With --verbose, a heartbeat on stderr (the journal under systemd) so a stall is visible."""
+    if VERBOSE:
+        print(f"{stamp()} . {msg}", file=sys.stderr, flush=True)
+
+
+def fmt(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="minutes")
+
+
+# ---------------------------------------------------------------- dependency folders
+
+
+def dep_kind(path: Path) -> str | None:
+    """What kind of regenerable dependency or build folder path is, or None."""
+    if path.is_symlink() or not path.is_dir():
+        return None
+    if path.name in DEP_NAMES:
+        return path.name
+    if (path / "pyvenv.cfg").is_file():
+        return "venv"
+    if path.name == "target" and any((path.parent / f).is_file() for f in ("Cargo.toml", "pom.xml")):
+        return "target"
+    return None
+
+
+def restore_hint(path: Path) -> str:
+    kind, parent = dep_kind(path) or path.name, path.parent
+    if kind == "node_modules":
+        for lock, cmd in (("bun.lock", "bun install"), ("bun.lockb", "bun install"), ("pnpm-lock.yaml", "pnpm install"),
+                          ("yarn.lock", "yarn install"), ("package-lock.json", "npm ci")):
+            if (parent / lock).exists():
+                return f"cd {parent} && {cmd}"
+        return f"cd {parent} && npm install"
+    if kind == "venv":
+        req = " && ./{0}/bin/pip install -r requirements.txt".format(path.name) if (parent / "requirements.txt").exists() else ""
+        return f"cd {parent} && python3 -m venv {path.name}{req}"
+    if kind == "target":
+        return f"cd {parent} && {'cargo build' if (parent / 'Cargo.toml').exists() else 'mvn package'}"
+    if kind == ".terraform":
+        return f"cd {parent} && terraform init"
+    return "regenerated on next use"
+
+
+def walk(root: Path):
+    """os.walk without following symlinks, skipping dependency folders and .git; yields (dirpath, dirs, files)."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        keep = []
+        for d in dirnames:
+            p = Path(dirpath, d)
+            if d == ".git" or p.is_symlink() or dep_kind(p):
+                filenames.append(d)
+            else:
+                keep.append(d)
+        dirnames[:] = keep
+        yield dirpath, keep, filenames
+
+
+def dep_dirs(root: Path) -> list[Path]:
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        keep = []
+        for d in dirnames:
+            p = Path(dirpath, d)
+            if p.is_symlink() or d == ".git":
+                continue
+            if dep_kind(p):
+                found.append(p)
+            else:
+                keep.append(d)
+        dirnames[:] = keep
+    return found
+
+
+def newest_mtime(path: Path) -> float:
+    """Newest mtime of path and its contents, not following symlinks, ignoring what is inside dependency folders."""
+    newest = path.lstat().st_mtime
+    if path.is_dir() and not path.is_symlink():
+        for dirpath, _, names in walk(path):
+            for n in names:
+                try:
+                    newest = max(newest, os.lstat(os.path.join(dirpath, n)).st_mtime)
+                except OSError:
+                    pass
+    return newest
+
+
+def size_of(path: Path) -> int:
+    if path.is_symlink() or not path.is_dir():
+        return path.lstat().st_size
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for n in filenames:
+            try:
+                total += os.lstat(os.path.join(dirpath, n)).st_size
+            except OSError:
+                pass
+    return total
+
+
+# ---------------------------------------------------------------- sessions
+
+
+def transcripts(cfg: Config, since: float) -> list[Path]:
+    """Every session transcript modified since `since`: local and Remote Control (the projects root may be a
+    symlink), their subagents, and self-hosted runner sessions."""
+    roots = [cfg.projects] + sorted(cfg.runner_sessions.glob("*.claude-config/projects"))
+    found = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, _, filenames in os.walk(root, followlinks=True):
+            for n in filenames:
+                p = Path(dirpath, n)
+                if n.endswith(".jsonl") and p.stat().st_mtime >= since:
+                    found.append(p)
+    return found
+
+
+def path_pattern(cfg: Config) -> re.Pattern:
+    forms = []
+    for root in (cfg.work, cfg.runner_sessions, cfg.scratch_root):
+        forms.append(re.escape(str(root)))
+        try:
+            rel = root.relative_to(cfg.home)
+        except ValueError:
+            continue
+        forms += [r"~/" + re.escape(str(rel)), r"\$HOME/" + re.escape(str(rel)), r"\$\{HOME\}/" + re.escape(str(rel))]
+    return re.compile(r"(?:" + "|".join(forms) + r")(?:/[^\s'\"`;|&()<>$*,\\]*)?")
+
+
+def normalise(cfg: Config, s: str) -> str:
+    for prefix in ("~/", "$HOME/", "${HOME}/"):
+        if s.startswith(prefix):
+            return str(cfg.home / s[len(prefix):]).rstrip("/")
+    return s.rstrip("/")
+
+
+def epoch_of(ts: str) -> float | None:
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return None
+
+
+def scan_activity(cfg: Config, window: float) -> dict[str, float]:
+    """Latest time each path was a session's cwd or named in an assistant tool call. Tool output does not count:
+    a `git worktree list` or `ls` result would otherwise keep everything it prints alive."""
+    since = cfg.now - window
+    pat = path_pattern(cfg)
+    acts: dict[str, float] = {}
+
+    def note(p: str, t: float) -> None:
+        p = normalise(cfg, p)
+        if t > acts.get(p, 0):
+            acts[p] = t
+
+    files = transcripts(cfg, since)
+    progress(f"reading {len(files)} transcripts modified since {fmt(since)}")
+    started = time.monotonic()
+    for i, f in enumerate(files, 1):
+        if i % 50 == 0:
+            progress(f"read {i}/{len(files)} transcripts in {time.monotonic() - started:.0f}s")
+        with f.open(errors="replace") as fh:
+            for line in fh:
+                has_tool = '"tool_use"' in line
+                if not has_tool and '"cwd"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                t = epoch_of(e.get("timestamp", ""))
+                if t is None or t < since:
+                    continue
+                cwd = e.get("cwd")
+                if isinstance(cwd, str) and pat.fullmatch(cwd):
+                    note(cwd, t)
+                if has_tool and e.get("type") == "assistant":
+                    for c in (e.get("message") or {}).get("content") or []:
+                        if isinstance(c, dict) and c.get("type") == "tool_use":
+                            for m in pat.finditer(json.dumps(c.get("input", {})).replace("\\/", "/")):
+                                note(m.group(0), t)
+    progress(f"transcripts read: {len(acts)} referenced paths")
+    return acts
+
+
+def live_cwds() -> list[str]:
+    cwds = []
+    for proc in Path("/proc").iterdir():
+        if proc.name.isdigit():
+            try:
+                cwds.append(os.readlink(proc / "cwd"))
+            except OSError:
+                pass
+    return cwds
+
+
+def pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def live_sessions(cfg: Config) -> list[dict]:
+    """Session records whose process is still running, local and runner."""
+    dirs = [cfg.home / ".claude/sessions"] + sorted(cfg.runner_sessions.glob("*.claude-config/sessions"))
+    live = []
+    for d in dirs:
+        for f in d.glob("*.json"):
+            try:
+                rec = json.loads(f.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(rec, dict) and "sessionId" in rec and pid_alive(rec.get("pid")):
+                live.append({**rec, "record": str(f)})
+    return live
+
+
+def under(p: str, root: Path) -> bool:
+    r = str(root)
+    return p == r or p.startswith(r + "/")
+
+
+def last_reference(acts: dict[str, float], root: Path) -> float:
+    return max((t for p, t in acts.items() if under(p, root)), default=0.0)
+
+
+# ---------------------------------------------------------------- units
+
+
+def units(cfg: Config, acts: dict[str, float], cwds: list[str], live: list[dict]) -> list[Unit]:
+    now = cfg.now
+
+    def used(root: Path) -> bool:
+        return any(under(c, root) for c in cwds)
+
+    out: list[Unit] = []
+    owners: list[tuple[Path, float]] = []
+
+    if cfg.work.is_dir():
+        for p in sorted(cfg.work.iterdir()):
+            if p.name.startswith(".") or (p.is_dir() and not p.is_symlink() and (p / PIN).exists()):
+                continue
+            a = now if used(p) else max(newest_mtime(p), last_reference(acts, p))
+            out.append(Unit(p, "work", a))
+            if p.is_dir() and not p.is_symlink():
+                owners.append((p, a))
+
+    live_cfgs = {Path(r["record"]).parent.parent for r in live}
+    if cfg.runner_sessions.is_dir():
+        for wd in sorted(cfg.runner_sessions.iterdir()):
+            cfgdir = cfg.runner_sessions / f"{wd.name}.claude-config"
+            if not RUNNER_ID.match(wd.name) or wd.is_symlink() or not wd.is_dir():
+                continue
+            if cfgdir in live_cfgs or used(wd) or used(cfgdir):
+                a = now
+            else:
+                ts = [p.stat().st_mtime for p in (cfgdir / "projects").rglob("*.jsonl")] if (cfgdir / "projects").is_dir() else []
+                a = max([max(ts) if ts else newest_mtime(wd), last_reference(acts, wd)])
+            out.append(Unit(wd, "runner", a))
+            owners.append((wd, a))
+
+    live_ids = {r["sessionId"] for r in live}
+    if cfg.scratch_root.is_dir():
+        for proj in sorted(cfg.scratch_root.iterdir()):
+            if not proj.is_dir() or proj.is_symlink():
+                continue
+            for s in sorted(proj.iterdir()):
+                if not s.is_dir() or s.is_symlink():
+                    continue
+                a = now if (s.name in live_ids or used(s)) else max(newest_mtime(s), last_reference(acts, s))
+                out.append(Unit(s, "scratch", a))
+
+    for owner, a in owners:
+        for d in dep_dirs(owner):
+            out.append(Unit(d, "deps", a))
+    return out
+
+
+# ---------------------------------------------------------------- git
+
+
+def git(repo: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout)
+
+
+def fetch_origin(repo: Path) -> str | None:
+    """Fetch origin's branches into refs/remotes/origin, over HTTPS with gh's token for GitHub so a night run never
+    asks the SSH agent. Returns an error, or None."""
+    url = git(repo, "remote", "get-url", "origin").stdout.strip()
+    if url.startswith("git@github.com:"):
+        url = "https://github.com/" + url[len("git@github.com:"):]
+    elif url.startswith("ssh://git@github.com/"):
+        url = "https://github.com/" + url[len("ssh://git@github.com/"):]
+    r = git(repo, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+            "fetch", "--quiet", "--prune", url, "+refs/heads/*:refs/remotes/origin/*", timeout=600)
+    return None if r.returncode == 0 else (r.stderr.strip() or f"git fetch exited {r.returncode}")
+
+
+def ref_upstream(repo: Path, ref: str) -> bool:
+    """A ref is safe when its commits are on an origin branch or its content is already in origin's default
+    branch (ancestor, or a squash-merge whose files already match)."""
+    if git(repo, "rev-list", "--count", ref, "--not", "--remotes=origin").stdout.strip() == "0":
+        return True
+    base = git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+    if not base:
+        for b in ("origin/main", "origin/master"):
+            if git(repo, "rev-parse", "-q", "--verify", b).returncode == 0:
+                base = b
+                break
+    if not base:
+        return False
+    if git(repo, "merge-base", "--is-ancestor", ref, base).returncode == 0:
+        return True
+    changed = [f for f in git(repo, "diff", "--name-only", f"{base}...{ref}").stdout.splitlines() if f]
+    return bool(changed) and not git(repo, "diff", "--name-only", base, ref, "--", *changed).stdout.strip()
+
+
+def git_hold(root: Path) -> str | None:
+    """Why root must be kept for git's sake: a repo inside it with uncommitted changes, a stash, no remote, or
+    commits on no origin branch; or a linked worktree, which the worktree cleanup removes first."""
+    if root.is_symlink() or not root.is_dir():
+        return None
+    repos = []
+    for dirpath, dirnames, filenames in walk(root):
+        if ".git" in filenames:
+            repos.append(Path(dirpath))
+    for repo in repos:
+        rel = repo.relative_to(root) if repo != root else Path(".")
+        progress(f"git check {repo}")
+        if (repo / ".git").is_file():
+            return f"{rel} is a linked git worktree"
+        st = git(repo, "status", "--porcelain")
+        if st.returncode != 0:
+            return f"{rel}: git status failed: {st.stderr.strip()}"
+        if st.stdout.strip():
+            return f"{rel} has uncommitted changes"
+        if git(repo, "stash", "list").stdout.strip():
+            return f"{rel} has a stash"
+        if not git(repo, "remote").stdout.split():
+            return f"{rel} has no remote"
+        if "origin" not in git(repo, "remote").stdout.split():
+            return f"{rel} has no origin remote"
+        progress(f"fetching origin for {repo}")
+        err = fetch_origin(repo)
+        if err:
+            return f"{rel}: fetch failed: {err}"
+        refs = [r for r in git(repo, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.split() if r]
+        if git(repo, "rev-parse", "-q", "--verify", "HEAD").returncode == 0:
+            refs.append("HEAD")
+        for ref in refs:
+            if not ref_upstream(repo, ref):
+                return f"{rel}: {ref} has commits not on origin"
+    return None
+
+
+# ---------------------------------------------------------------- deletion
+
+
+def remove(cfg: Config, path: Path) -> None:
+    roots = (cfg.work, cfg.runner_sessions, cfg.scratch_root)
+    if not any(under(str(path), r) and path != r for r in roots):
+        raise RuntimeError(f"refusing to delete {path}: outside the cleanup roots")
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
+
+
+def trim_runner(cfg: Config, wd: Path) -> None:
+    """Delete a runner session's working folder and its config copy, except the transcripts in projects/."""
+    cfgdir = cfg.runner_sessions / f"{wd.name}.claude-config"
+    remove(cfg, wd)
+    if cfgdir.is_dir() and not cfgdir.is_symlink():
+        for child in cfgdir.iterdir():
+            if child.name != "projects":
+                remove(cfg, child)
+
+
+def record_deletion(cfg: Config, u: Unit, size: int) -> None:
+    if u.kind == "deps":
+        hint = restore_hint(u.path)
+    elif u.kind == "runner":
+        hint = f"transcripts kept in {u.path}.claude-config/projects"
+    elif u.kind == "work":
+        hint = f"notes and scripts: claude-config log --stat -- {u.path.relative_to(cfg.home)}"
+    else:
+        hint = "-"
+    cfg.deleted_path.parent.mkdir(parents=True, exist_ok=True)
+    with cfg.deleted_path.open("a") as fh:
+        fh.write(f"{fmt(cfg.now)}\t{u.kind}\t{u.path}\t{size}\t{hint}\n")
+
+
+# ---------------------------------------------------------------- state and run
+
+
+def load_state(cfg: Config) -> dict:
+    try:
+        return json.loads(cfg.state_path.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save_state(cfg: Config, state: dict) -> None:
+    cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg.state_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1, sort_keys=True))
+    tmp.replace(cfg.state_path)
+
+
+def mb(n: int) -> str:
+    return f"{n / 1048576:.0f} MB"
+
+
+def run(cfg: Config, dry: bool, worktrees: bool = True) -> int:
+    tag = " (dry-run)" if dry else ""
+    state = load_state(cfg)
+    acts = scan_activity(cfg, max(TTL.values()) + DAY)
+    cwds = cfg.cwds if cfg.cwds is not None else live_cwds()
+    live = live_sessions(cfg)
+    seen: set[str] = set()
+    freed = deleted = 0
+    deleted_paths: list[Path] = []
+
+    progress("walking work, runner session and scratchpad folders")
+    found = units(cfg, acts, cwds, live)
+    progress("found " + ", ".join(f"{sum(1 for u in found if u.kind == k)} {k}" for k in TTL) + f"; {len(live)} live sessions")
+    for i, u in enumerate(found, 1):
+        if i % 100 == 0:
+            progress(f"evaluated {i}/{len(found)}")
+        key = str(u.path)
+        if any(under(key, d) for d in deleted_paths) or not os.path.lexists(u.path):
+            continue
+        seen.add(key)
+        e = state.get(key, {})
+        expires = u.activity + TTL[u.kind]
+        entry = {"kind": u.kind, "last_activity": fmt(u.activity), "expires": fmt(expires)}
+        if cfg.now < expires:
+            if e.get("pending_since"):
+                log(cfg, f"active again, no longer pending: {key}")
+            state[key] = entry
+            continue
+        pending = e.get("pending_since")
+        if not pending:
+            size = size_of(u.path)
+            state[key] = {**entry, "pending_since": cfg.now, "size": size}
+            log(cfg, f"PENDING {u.kind} {key} ({mb(size)}), idle since {fmt(u.activity)}; deleted on a run after "
+                     f"{fmt(cfg.now + CONFIRM_GAP)} if still idle")
+            continue
+        state[key] = {**e, **entry}
+        if cfg.now - pending < CONFIRM_GAP:
+            continue
+        hold = git_hold(u.path) if u.kind in ("work", "runner") else None
+        if hold:
+            if e.get("held") != hold:
+                log(cfg, f"HELD {u.kind} {key}: {hold}")
+            state[key]["held"] = hold
+            continue
+        state[key].pop("held", None)
+        size = e.get("size") or size_of(u.path)
+        log(cfg, f"DELETE{tag} {u.kind} {key} ({mb(size)}), idle since {fmt(u.activity)}")
+        if dry:
+            continue
+        if u.kind == "runner":
+            trim_runner(cfg, u.path)
+        else:
+            remove(cfg, u.path)
+        record_deletion(cfg, u, size)
+        deleted_paths.append(u.path)
+        del state[key]
+        seen.discard(key)
+        freed += size
+        deleted += 1
+
+    for key in list(state):
+        if key not in seen:
+            del state[key]
+    save_state(cfg, state)
+    pending = sum(1 for v in state.values() if v.get("pending_since"))
+    log(cfg, f"done{tag}: {deleted} deleted ({mb(freed)} freed), {pending} pending, "
+             f"{sum(1 for v in state.values() if v.get('held'))} held, {len(state)} tracked")
+
+    if worktrees:
+        cmd = ["claude-cleanup-worktrees", *(["--dry-run"] if dry else []), *(["--verbose"] if VERBOSE else [])]
+        progress(f"running {' '.join(cmd)}")
+        # Streamed line by line, so its progress reaches the journal as it happens.
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as p:
+            assert p.stdout is not None
+            for line in p.stdout:
+                line = line.rstrip("\n")
+                if line.startswith(". "):
+                    progress(f"worktrees: {line[2:]}")
+                else:
+                    log(cfg, f"worktrees: {line}")
+        if p.returncode != 0:
+            raise RuntimeError(f"claude-cleanup-worktrees exited {p.returncode}")
+    return 0
+
+
+def backup_problem(show_output: str, now: float) -> str | None:
+    """Why the last claude-config backup does not clear the cleanup to run, from `systemctl show` output."""
+    props = dict(line.split("=", 1) for line in show_output.splitlines() if "=" in line)
+    if props.get("Result") != "success":
+        return f"last backup result is {props.get('Result')!r}"
+    if props.get("ExecMainStatus", "0") != "0":
+        return f"last backup exited with status {props.get('ExecMainStatus')}"
+    ts = props.get("ExecMainExitTimestamp", "").lstrip("@")
+    if not ts.isdigit():
+        return "the backup has never finished since boot"
+    if now - int(ts) > BACKUP_MAX_AGE:
+        return f"last backup finished {(now - int(ts)) / 3600:.1f} h ago"
+    return None
+
+
+def notify_failure(cfg: Config, msg: str) -> None:
+    text = (f"<b>claude-cleanup failed</b> on {os.uname().nodename}: "
+            f"{msg.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')}\n"
+            f"Log: ~/echobox/claude-local/cleanup.log")
+    try:
+        subprocess.run([str(cfg.home / "bin/telegram-call"), "sendMessage", "-"],
+                       input=json.dumps({"text": text, "parse_mode": "HTML"}), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        print("Telegram notification failed", file=sys.stderr)
+
+
+def print_pending(cfg: Config) -> None:
+    for key, v in sorted(load_state(cfg).items()):
+        if v.get("held"):
+            print(f"held     {v['kind']:7} {key}: {v['held']}")
+        elif v.get("pending_since"):
+            print(f"pending  {v['kind']:7} {key} ({mb(v.get('size', 0))}), deletable after "
+                  f"{fmt(v['pending_since'] + CONFIRM_GAP)}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dry-run", action="store_true", help="update the state file and log, delete nothing")
+    ap.add_argument("--pending", action="store_true", help="list pending and held paths, change nothing")
+    ap.add_argument("-v", "--verbose", action="store_true", help="print progress to stderr as each phase runs")
+    args = ap.parse_args()
+    global VERBOSE
+    VERBOSE = args.verbose
+    cfg = Config.for_home(Path.home())
+    if args.pending:
+        print_pending(cfg)
+        return 0
+    cfg.log_path.parent.mkdir(parents=True, exist_ok=True)
+    with cfg.state_path.with_suffix(".lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another claude-cleanup is running", file=sys.stderr)
+            return 1
+        # A hung git fetch or filesystem must end as a reported failure, not a silent stall.
+        def timed_out(signum, frame):
+            raise TimeoutError(f"still running after {MAX_RUNTIME // HOUR} h")
+
+        signal.signal(signal.SIGALRM, timed_out)
+        signal.alarm(MAX_RUNTIME)
+        try:
+            show = subprocess.run(["systemctl", "--user", "show", "claude-config-sync.service", "-p", "Result",
+                                   "-p", "ExecMainStatus", "-p", "ExecMainExitTimestamp", "--timestamp=unix"],
+                                  capture_output=True, text=True).stdout
+            problem = backup_problem(show, cfg.now)
+            if problem:
+                raise RuntimeError(f"not running: {problem}")
+            log(cfg, f"start{' (dry-run)' if args.dry_run else ''}")
+            return run(cfg, dry=args.dry_run)
+        except Exception as e:
+            log(cfg, f"FAILED: {e}\n{traceback.format_exc()}")
+            notify_failure(cfg, str(e))
+            return 1
+        finally:
+            with cfg.log_path.open("a") as fh:
+                fh.write("".join(line + "\n" for line in cfg.log_lines))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

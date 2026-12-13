@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# desc: Remove git worktrees that Claude sessions used, once idle for a day with nothing unpushed or uncommitted.
+# usage: claude-cleanup-worktrees [--dry-run] [--verbose]
+#   --verbose prints progress lines starting ". " as each step runs. Scans every primary checkout directly under $CLAUDE_CLEANUP_REPO_ROOTS (default ~/echobox/repos and
+#   ~/projects). Removes with `git worktree remove` only, never deleting a branch; each removal is logged to
+#   ~/echobox/claude-local/worktrees.txt with the command that restores it.
+set -uo pipefail
+
+dry=0 verbose=0
+for arg in "$@"; do
+  case $arg in
+    --dry-run) dry=1 ;;
+    --verbose | -v) verbose=1 ;;
+    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+read -r -a roots <<< "${CLAUDE_CLEANUP_REPO_ROOTS:-$HOME/echobox/repos $HOME/projects}"
+state=$HOME/echobox/claude-local/worktrees.txt
+# Local and Remote Control transcripts (a symlink, so find needs -L), and self-hosted runner sessions'.
+transcript_roots=("$HOME/.claude/projects")
+for d in "$HOME"/echobox/claude-runners/workspaces/_sessions/*.claude-config/projects; do
+  [[ -d $d ]] && transcript_roots+=("$d")
+done
+idle_secs=$((24 * 3600))
+now=$(date +%s)
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+log() { printf '%s\n' "$*"; }
+progress() { ((verbose)) && printf '. %s %s\n' "$(date -Is)" "$*"; return 0; }
+
+# path -> repo, one line per linked worktree whose directory still exists.
+: > "$tmp/worktrees.tsv"
+for root in "${roots[@]}"; do
+  [[ -d $root ]] || continue
+  for repo in "$root"/*/; do
+    repo=${repo%/}
+    # A primary checkout has a .git directory; a linked worktree has a .git file.
+    [[ -d $repo/.git ]] || continue
+    progress "listing worktrees of $repo"
+    # Prune only drops the records of worktrees whose directory is already gone.
+    if ((dry)); then
+      git -C "$repo" worktree prune -n -v 2>&1 | sed "s|^|prune (dry-run) $repo: |" >&2
+    else
+      git -C "$repo" worktree prune -v 2>&1 | sed "s|^|prune $repo: |" >&2
+    fi
+    git -C "$repo" worktree list --porcelain 2>/dev/null | awk -v repo="$repo" '
+      /^worktree /{p=substr($0,10); n++}
+      n>1 && /^worktree /{print p "\t" repo}'
+  done
+done | sort -u -t$'\t' -k1,1 > "$tmp/all.tsv"
+while IFS=$'\t' read -r wt repo; do
+  [[ -d $wt ]] && printf '%s\t%s\n' "$wt" "$repo"
+done < "$tmp/all.tsv" > "$tmp/worktrees.tsv"
+
+cut -f1 "$tmp/worktrees.tsv" > "$tmp/paths.txt"
+[[ -s $tmp/paths.txt ]] || { log "no linked worktrees found under: ${roots[*]}"; exit 0; }
+
+progress "$(wc -l < "$tmp/paths.txt") linked worktrees; searching transcripts for them"
+# grep -o returns the longest match at each position, so /x/foo is not credited for a mention of /x/foo-bar.
+find -L "${transcript_roots[@]}" -name '*.jsonl' -print0 > "$tmp/transcripts"
+xargs -0 -r grep -ohF -f "$tmp/paths.txt" < "$tmp/transcripts" 2>/dev/null | sort -u > "$tmp/referenced.txt"
+# Recent use is a session working directory inside the worktree or a tool call naming it, not a mention in a
+# tool's output: a `git worktree list` in another session would otherwise keep every worktree alive.
+progress "$(wc -l < "$tmp/referenced.txt") referenced by a session; checking the last 24h of transcripts"
+cutoff=$(date -u -d "@$((now - idle_secs))" +%Y-%m-%dT%H:%M:%S)
+# shellcheck disable=SC2016
+find -L "${transcript_roots[@]}" -name '*.jsonl' -mmin -$((idle_secs / 60)) -print0 \
+  | xargs -0 -r jq -r --arg c "$cutoff" '
+      select((.timestamp // "") >= $c)
+      | (.cwd // empty),
+        (select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .input | tostring)' 2>/dev/null \
+  | grep -ohF -f "$tmp/paths.txt" | sort -u > "$tmp/recent.txt"
+
+# Working directories of every live process, to leave alone anything in use.
+for p in /proc/[0-9]*/cwd; do readlink "$p" 2>/dev/null; done | sort -u > "$tmp/cwds.txt"
+
+# Fetch each repo once, over HTTPS with gh's token so the nightly run never asks the SSH agent.
+declare -A fetched
+fetch_repo() {
+  local repo=$1 url https
+  [[ -n ${fetched[$repo]:-} ]] && return "${fetched[$repo]}"
+  url=$(git -C "$repo" remote get-url origin 2>/dev/null) || { fetched[$repo]=1; return 1; }
+  case $url in
+    git@github.com:*) https="https://github.com/${url#git@github.com:}" ;;
+    ssh://git@github.com/*) https="https://github.com/${url#ssh://git@github.com/}" ;;
+    https://*) https=$url ;;
+    *) fetched[$repo]=1; return 1 ;;
+  esac
+  progress "fetching $repo"
+  if timeout 120 git -C "$repo" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+      fetch --quiet --prune "$https" '+refs/heads/*:refs/remotes/origin/*' 2> "$tmp/fetch.err"; then
+    fetched[$repo]=0
+  else
+    log "fetch failed for $repo, skipping its worktrees: $(tr '\n' ' ' < "$tmp/fetch.err")"
+    fetched[$repo]=1
+  fi
+  return "${fetched[$repo]}"
+}
+
+# Newest mtime among the worktree's own git metadata and its tracked and untracked-unignored files.
+last_activity() {
+  local wt=$1 gitdir newest=0 t
+  gitdir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || { echo "$now"; return; }
+  for f in "$gitdir/HEAD" "$gitdir/index" "$gitdir/logs/HEAD"; do
+    [[ -e $f ]] || continue
+    t=$(stat -c %Y "$f"); ((t > newest)) && newest=$t
+  done
+  t=$(cd "$wt" && git ls-files -z -c -o --exclude-standard 2>/dev/null \
+      | xargs -0 -r stat -c %Y -- 2>/dev/null | sort -n | tail -1)
+  [[ -n $t ]] && ((t > newest)) && newest=$t
+  echo "$newest"
+}
+
+# 0 when every commit on HEAD is on a remote branch, or its content is already in the default branch.
+upstream_ok() {
+  local wt=$1 base n3 n2
+  # Only origin's refs, which the fetch just pruned; other refs/remotes/* namespaces are never refreshed.
+  [[ $(git -C "$wt" rev-list --count HEAD --not --remotes=origin -- 2>/dev/null) == 0 ]] && return 0
+  base=$(git -C "$wt" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null) || return 1
+  git -C "$wt" merge-base --is-ancestor HEAD "$base" 2>/dev/null && return 0
+  n3=$(git -C "$wt" diff --name-only -z "$base...HEAD" 2>/dev/null | tr '\0' '\n' | grep -c .)
+  ((n3 > 0)) || return 1
+  n2=$(git -C "$wt" diff --name-only -z "$base...HEAD" 2>/dev/null \
+       | xargs -0 -r git -C "$wt" diff --name-only "$base" HEAD -- 2>/dev/null | grep -c .)
+  ((n2 == 0))
+}
+
+# 0 when any line of the file equals the path or lies beneath it.
+holds_path() { awk -v w="$2" -v d="$2/" '$0==w || index($0,d)==1 {f=1} END{exit !f}' "$1"; }
+
+removed=0 kept=0
+skip() { log "keep   $wt: $*"; kept=$((kept + 1)); }
+while IFS=$'\t' read -r wt repo; do
+
+  grep -qxF -- "$wt" "$tmp/referenced.txt" || continue
+  progress "checking $wt"
+  if grep -qxF -- "$wt" "$tmp/recent.txt"; then skip "mentioned by a session in the last 24h"; continue; fi
+  if git -C "$repo" worktree list --porcelain | awk -v w="$wt" '/^worktree /{p=substr($0,10)} /^locked/{if(p==w) f=1} END{exit !f}'; then
+    skip "locked"; continue
+  fi
+  if awk -v d="$wt/" 'index($0,d)==1 {f=1} END{exit !f}' "$tmp/paths.txt"; then
+    skip "contains another worktree"; continue
+  fi
+  if holds_path "$tmp/cwds.txt" "$wt"; then
+    skip "a running process has its working directory here"; continue
+  fi
+  last=$(last_activity "$wt")
+  if ((now - last < idle_secs)); then
+    skip "active $(( (now - last) / 3600 ))h ago"; continue
+  fi
+  status=$(git -C "$wt" status --porcelain 2>&1) || { skip "git status failed: $status"; continue; }
+  if [[ -n $status ]]; then skip "uncommitted changes ($(grep -c . <<< "$status") paths)"; continue; fi
+  fetch_repo "$repo" || { skip "could not fetch $repo"; continue; }
+  if ! upstream_ok "$wt"; then
+    skip "$(git -C "$wt" rev-list --count HEAD --not --remotes=origin --) commit(s) not on any origin branch or in the default branch"
+    continue
+  fi
+
+  branch=$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null) || branch=""
+  head=$(git -C "$wt" rev-parse HEAD)
+  if [[ -n $branch ]]; then restore="git -C $repo worktree add $wt $branch"
+  else restore="git -C $repo worktree add --detach $wt $head"; fi
+
+  if ((dry)); then
+    log "REMOVE (dry-run) $wt [${branch:-detached $head}], idle $(( (now - last) / 3600 ))h"
+    removed=$((removed + 1))
+  elif out=$(git -C "$repo" worktree remove "$wt" 2>&1); then
+    log "REMOVE $wt [${branch:-detached $head}], idle $(( (now - last) / 3600 ))h"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "$repo" "$wt" "${branch:--}" "$head" "$restore" >> "$state"
+    removed=$((removed + 1))
+  else
+    skip "git worktree remove refused: $out"
+  fi
+done < "$tmp/worktrees.tsv"
+
+log "worktrees: $(wc -l < "$tmp/worktrees.tsv") linked, $(grep -cxFf "$tmp/referenced.txt" "$tmp/paths.txt") referenced by sessions, $removed removed$( ((dry)) && echo ' (dry-run)'), $kept kept"

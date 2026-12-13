@@ -1,6 +1,7 @@
 [Unit]
 Description=Commit and push ~/.claude config to the claude-config repo
+OnSuccess=claude-cleanup.service
 
 [Service]
 Type=oneshot
-ExecStart=%h/bin/claude-config
+ExecStart=%h/bin/claude-config --verbose
