@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # desc: Upload files, or stdin, to the ShareX-compatible server configured in the env file and print each direct link.
 # usage: sharex [-n name] [file|-]...
-#   With no files, or "-", uploads stdin. -n sets the name stdin is uploaded as (default paste.txt);
-#   its extension decides how the server serves it.
+#   With no files, or "-", uploads stdin as paste.<ext>, the extension detected from its content.
+#   -n sets the name instead; the extension decides how the server serves it.
 #   Reads SHAREX_URL (the upload endpoint) and SHAREX_TOKEN from $SHAREX_ENV, else ~/.config/sharex/env.
 set -euo pipefail
 
 usage() { echo "usage: sharex [-n name] [file|-]..." >&2; exit 2; }
 
-stdin_name=paste.txt
+stdin_name=
 while (($#)); do
   case $1 in
     -n|--name) stdin_name=${2:?-n needs a name}; shift 2 ;;
@@ -34,6 +34,16 @@ env_file="${SHAREX_ENV:-${HOME:-/nonexistent}/.config/sharex/env}"
 stdin_file=
 trap '[[ -z $stdin_file ]] || rm -f "$stdin_file"' EXIT
 
+detect_ext() {
+  local mime ext=
+  mime=$(file -b --mime-type "$1")
+  [[ ! -r /etc/mime.types ]] || ext=$(awk -v m="$mime" '$1 == m && NF > 1 { print $2; exit }' /etc/mime.types)
+  if [[ -n $ext ]]; then echo "$ext"
+  elif [[ $mime == text/* ]]; then echo txt
+  else echo bin
+  fi
+}
+
 upload() {
   local path=$1 name=$2 response url
   # The token goes through a curl config on a pipe so it never appears in the process list.
@@ -58,6 +68,7 @@ for file in "$@"; do
       cat >"$stdin_file"
     fi
     [[ -s $stdin_file ]] || { echo "sharex: stdin was empty" >&2; status=1; continue; }
+    [[ -n $stdin_name ]] || stdin_name=paste.$(detect_ext "$stdin_file")
     upload "$stdin_file" "$stdin_name" || status=1
   elif [[ -f $file && -r $file ]]; then
     upload "$file" "${file##*/}" || status=1
