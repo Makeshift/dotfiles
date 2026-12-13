@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # desc: Commit and push ~/.claude config and memory to the private claude-config repo, or run git against it.
 # usage: claude-config            commit any changes and push
+#        claude-config -v         the same, printing each step and each file as it is redacted and staged
 #        claude-config <git args> run git on the repo, e.g. claude-config status, claude-config log
 # The repo is bare at ~/.local/share/claude-config.git with $HOME as its work tree; the
-# whitelist of tracked paths is ~/.claude/claude-config.gitignore.
-set -euo pipefail
+# whitelist of tracked paths is ~/.claude/claude-config.gitignore. Every file passes through
+# `betterleaks redact` as a git clean filter, so the repo holds the redacted text and the files on
+# disk stay as they are. A failed redaction stops the sync and is reported on Telegram; a failed
+# push is only reported once it has failed on several runs in a row.
+set -Eeuo pipefail
+
+redactor=/usr/local/bin/betterleaks
 
 git_dir="$HOME/.local/share/claude-config.git"
 if [ ! -d "$git_dir" ]; then
@@ -14,16 +20,121 @@ fi
 cg() { git --git-dir="$git_dir" --work-tree="$HOME" "$@"; }
 cd "$HOME"
 
+verbose=0
+if [ "${1:-}" = -v ] || [ "${1:-}" = --verbose ]; then
+  verbose=1
+  shift
+fi
 if [ $# -gt 0 ]; then
   cg "$@"
   exit
 fi
+step() { [ "$verbose" = 1 ] && echo "$(date -Is) . $*"; return 0; }
+add_flags=()
+[ "$verbose" = 1 ] && add_flags=(--verbose)
 
-cg add -A
+# Writes the parts of ~/.claude.json worth keeping, with credentials masked.
+export_claude_json() {
+  local src="$HOME/.claude.json" out="$HOME/.claude/claude-json.export.json"
+  [ -f "$src" ] || return 0
+  # shellcheck disable=SC2016
+  jq --sort-keys '
+    def is_ref: test("^\\$\\{[^}]+\\}$");
+    def secret_key: test("token|secret|pass|auth|key|cred|cookie|session|bearer"; "i");
+    # Query values, and any 20+ character run of letters and digits mixed, such as an id in a URL path.
+    def mask_str:
+      if is_ref then .
+      else gsub("(?<k>[?&][^=&#]+)=[^&#]*"; "\(.k)=<redacted>")
+         | gsub("(?<t>[A-Za-z0-9_-]{20,})"; if (.t | test("[0-9]") and test("[A-Za-z]")) then "<redacted>" else .t end)
+      end;
+    def mask_map: with_entries(
+      if (.key | secret_key) and (.value | type == "string") and (.value | is_ref | not)
+      then .value = "<redacted>" else . end);
+    # An OAuth client id is public and needed to restore the server.
+    def mask_server:
+      (.oauth.clientId // null) as $cid
+      | walk(if type == "string" then mask_str else . end)
+      | if .env then .env |= mask_map else . end
+      | if .headers then .headers |= mask_map else . end
+      | if .oauth then .oauth |= mask_map | (if $cid then .oauth.clientId = $cid else . end) else . end;
+    def servers: with_entries(.value |= mask_server);
+    {
+      mcpServers: ((.mcpServers // {}) | servers),
+      projects: ((.projects // {}) | with_entries(.value |= (
+        {hasTrustDialogAccepted, hasClaudeMdExternalIncludesApproved, allowedTools,
+         enabledMcpjsonServers, disabledMcpjsonServers, disabledMcpServers, mcpContextUris,
+         mcpServers: ((.mcpServers // {}) | servers)}
+        | with_entries(select(.value != null))))),
+      githubRepoPaths, autoUpdates, respectGitignore, workflowSizeGuideline, fleetViewGroupMode
+    } | with_entries(select(.value != null))
+  ' "$src" > "$out.tmp"
+  chmod 600 "$out.tmp"
+  mv "$out.tmp" "$out"
+}
+
+# Nested git repos under work/ would be added as gitlinks; info/exclude outranks the whitelist.
+exclude_nested_repos() {
+  local work="$HOME/echobox/claude-local/work"
+  mkdir -p "$git_dir/info"
+  {
+    echo "# Written by claude-config: git repos cloned under work/."
+    if [ -d "$work" ]; then
+      find "$work" -mindepth 2 \( -name node_modules -o -name .venv \) -prune -o -name .git -print \
+        | sed -e "s|^$HOME||" -e 's|/\.git$|/|' | sort
+    fi
+  } > "$git_dir/info/exclude"
+}
+
+# required: a filter that fails stops the add, rather than git storing the file unfiltered.
+configure_redaction() {
+  [ -x "$redactor" ] || { echo "Redactor $redactor is missing." >&2; return 1; }
+  echo "* filter=redact" > "$git_dir/info/attributes"
+  cg config filter.redact.clean "$redactor redact -l error -"
+  cg config filter.redact.required true
+  # New rules can catch what older ones missed, so re-filter every tracked file when the version changes.
+  local version
+  version=$("$redactor" version)
+  if [ "$(cg config --get claudeconfig.redactorversion || true)" != "$version" ]; then
+    step "redactor changed to $version: re-filtering every tracked file"
+    cg add "${add_flags[@]}" --renormalize -- .
+    cg config claudeconfig.redactorversion "$version"
+  fi
+}
+
+notify_failure() {
+  jq -n --arg t "<b>claude-config backup failed</b> on $(hostname), line $1. Details: journalctl --user -u claude-config-sync" \
+    '{text: $t, parse_mode: "HTML"}' | "$HOME/bin/telegram-call" sendMessage - > /dev/null || true
+}
+trap 'notify_failure $LINENO' ERR
+
+step "exporting ~/.claude.json"
+export_claude_json
+step "listing git repos under work/ to exclude"
+exclude_nested_repos
+step "configuring the redaction filter"
+configure_redaction
+step "staging changes through the redaction filter"
+cg add "${add_flags[@]}" -A
 if cg diff --cached --quiet; then
   echo "No changes to commit."
 else
-  cg commit -q -m "Sync from $(hostname) on $(date +%F)"
+  # Unsigned: the signing key lives in an agent that is often unavailable to unattended runs.
+  cg -c commit.gpgsign=false commit -q -m "Sync from $(hostname) on $(date +%F)"
   echo "Committed: $(cg log -1 --format=%s) ($(cg show --stat --format= HEAD | tail -1))"
 fi
-cg push -q origin main
+
+# A push failure is usually transient auth; the commit stays local and the next run pushes it.
+max_push_failures=7
+step "pushing"
+if cg push -q origin main; then
+  cg config claudeconfig.pushfailures 0
+else
+  failures=$(( $(cg config --get claudeconfig.pushfailures || echo 0) + 1 ))
+  cg config claudeconfig.pushfailures "$failures"
+  echo "Push failed ($failures of $max_push_failures runs in a row); the commit is kept locally." >&2
+  if [ "$failures" -ge "$max_push_failures" ]; then
+    notify_failure "$LINENO: push failed $failures runs in a row"
+    exit 1
+  fi
+fi
+step "done"
