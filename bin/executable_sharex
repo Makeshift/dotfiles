@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # desc: Upload files, or stdin, to the ShareX-compatible server configured in the env file and print each direct link.
-# usage: sharex [-n name] [file|-]...
+# usage: sharex [-d] [-n name] [file|-]...
 #   With no files, or "-", uploads stdin as paste.<ext>, the extension detected from its content.
 #   -n sets the name instead; the extension decides how the server serves it.
+#   -d prints links that make the browser save the file instead of showing it.
 #   Reads SHAREX_URL (the upload endpoint) and SHAREX_TOKEN from $SHAREX_ENV, else ~/.config/sharex/env.
 set -euo pipefail
 
-usage() { echo "usage: sharex [-n name] [file|-]..." >&2; exit 2; }
+usage() { echo "usage: sharex [-d] [-n name] [file|-]..." >&2; exit 2; }
 
 stdin_name=
+download=false
 while (($#)); do
   case $1 in
+    -d|--download) download=true; shift ;;
     -n|--name) stdin_name=${2:?-n needs a name}; shift 2 ;;
     -h|--help) usage ;;
     --) shift; break ;;
@@ -53,7 +56,8 @@ upload() {
     echo "sharex: upload failed for $name: $response" >&2
     return 1
   fi
-  if ! url=$(jq -er '.raw_url // .url' <<<"$response"); then
+  if ! url=$(jq -er --argjson download "$download" \
+    'if $download then (.url // empty) + "/download" else .raw_url // .url end' <<<"$response"); then
     echo "sharex: no URL in the response for $name: $response" >&2
     return 1
   fi
