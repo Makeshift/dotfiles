@@ -1,10 +1,28 @@
 #!/usr/bin/env bash
-# desc: Upload files to the ShareX-compatible server configured in the env file and print each direct link.
-# usage: sharex <file>...
+# desc: Upload files, or stdin, to the ShareX-compatible server configured in the env file and print each direct link.
+# usage: sharex [-n name] [file|-]...
+#   With no files, or "-", uploads stdin. -n sets the name stdin is uploaded as (default paste.txt);
+#   its extension decides how the server serves it.
 #   Reads SHAREX_URL (the upload endpoint) and SHAREX_TOKEN from $SHAREX_ENV, else ~/.config/sharex/env.
 set -euo pipefail
 
-(($#)) || { echo "usage: sharex <file>..." >&2; exit 2; }
+usage() { echo "usage: sharex [-n name] [file|-]..." >&2; exit 2; }
+
+stdin_name=paste.txt
+while (($#)); do
+  case $1 in
+    -n|--name) stdin_name=${2:?-n needs a name}; shift 2 ;;
+    -h|--help) usage ;;
+    --) shift; break ;;
+    -?*) echo "sharex: unknown option $1" >&2; usage ;;
+    *) break ;;
+  esac
+done
+(($#)) || set -- -
+if [[ " $* " == *" - "* && -t 0 ]]; then
+  echo "sharex: nothing piped in; give a file or pipe something to upload" >&2
+  usage
+fi
 
 env_file="${SHAREX_ENV:-${HOME:-/nonexistent}/.config/sharex/env}"
 [[ -r $env_file ]] || { echo "sharex: cannot read $env_file" >&2; exit 1; }
@@ -13,27 +31,39 @@ env_file="${SHAREX_ENV:-${HOME:-/nonexistent}/.config/sharex/env}"
 : "${SHAREX_URL:?sharex: SHAREX_URL is not set in $env_file}"
 : "${SHAREX_TOKEN:?sharex: SHAREX_TOKEN is not set in $env_file}"
 
-status=0
-for file in "$@"; do
-  if [[ ! -f $file || ! -r $file ]]; then
-    echo "sharex: not a readable file: $file" >&2
-    status=1
-    continue
-  fi
-  name=${file##*/}
+stdin_file=
+trap '[[ -z $stdin_file ]] || rm -f "$stdin_file"' EXIT
+
+upload() {
+  local path=$1 name=$2 response url
   # The token goes through a curl config on a pipe so it never appears in the process list.
   if ! response=$(printf 'form-string = "token=%s"\n' "$SHAREX_TOKEN" |
     curl -sS --fail-with-body --max-time 300 -K - \
-      -F "upload=@${file}" --form-string "file=${name}" "$SHAREX_URL"); then
-    echo "sharex: upload failed for $file: $response" >&2
-    status=1
-    continue
+      -F "upload=@${path};filename=${name}" --form-string "file=${name}" "$SHAREX_URL"); then
+    echo "sharex: upload failed for $name: $response" >&2
+    return 1
   fi
   if ! url=$(jq -er '.raw_url // .url' <<<"$response"); then
-    echo "sharex: no URL in the response for $file: $response" >&2
-    status=1
-    continue
+    echo "sharex: no URL in the response for $name: $response" >&2
+    return 1
   fi
   echo "$url"
+}
+
+status=0
+for file in "$@"; do
+  if [[ $file == - ]]; then
+    if [[ -z $stdin_file ]]; then
+      stdin_file=$(mktemp)
+      cat >"$stdin_file"
+    fi
+    [[ -s $stdin_file ]] || { echo "sharex: stdin was empty" >&2; status=1; continue; }
+    upload "$stdin_file" "$stdin_name" || status=1
+  elif [[ -f $file && -r $file ]]; then
+    upload "$file" "${file##*/}" || status=1
+  else
+    echo "sharex: not a readable file: $file" >&2
+    status=1
+  fi
 done
 exit "$status"
