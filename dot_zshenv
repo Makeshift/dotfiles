@@ -1,4 +1,7 @@
 # Read by every zsh, including non-interactive ones that never load .zshrc.
+# AppImages export ARGV0; zsh would hand it to every command as argv[0], and mise then runs it as a shim.
+unset ARGV0
+
 case ":$PATH:" in
   *":$HOME/.local/share/mise/shims:"*) ;;
   *) export PATH="$HOME/.local/share/mise/shims:$PATH" ;;

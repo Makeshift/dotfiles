@@ -18,3 +18,4 @@ nonblock on
 altscreen on
 attrcolor b ".I"
 shell -$SHELL
+truecolor on

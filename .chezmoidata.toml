@@ -19,7 +19,7 @@
     "zsh",
   ]
 
-# Python CLIs, installed with `uv tool install` by run_onchange_after_15-uv-tools.sh.tmpl.
+# Python CLIs, installed with `uv tool install` by run_onchange_after_15-uv-python.sh.tmpl.
 # Scripts call them through `uvx`, so they also work where these aren't installed.
 [uv]
   # Becomes the default python/python3 in ~/.local/bin. Without a version, uv keeps whatever it already has.
