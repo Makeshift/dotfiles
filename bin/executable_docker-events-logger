@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Append one JSON line per Docker container, volume and network event, so a volume can be traced to the
+container and image it was attached to.
+
+usage: docker-events-logger [-v] [--log-dir DIR] [--max-bytes N]
+
+Runs `docker events` continuously and reconnects with backoff when it exits (Docker Desktop restarts),
+resuming from the last event seen. Writes DIR/events.jsonl (default /var/log/docker-events); once it passes
+N bytes (default 5 MiB, env DOCKER_EVENTS_MAX_BYTES) it replaces events.jsonl.1, capping disk at 2N.
+Volume events carry no image, so container details come from earlier container events or `docker inspect`.
+"""
+
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+EVENTS = ["create", "start", "stop", "die", "kill", "oom", "destroy",
+          "mount", "unmount", "connect", "disconnect"]
+# Attributes Docker adds to container events that are not container labels.
+NON_LABEL_ATTRS = {"image", "name", "exitCode", "execDuration", "signal", "execID"}
+# OCI image metadata is bulky and the same for every container of an image; Desktop's are on every container.
+DROPPED_LABEL_PREFIXES = ("org.opencontainers.image.", "desktop.docker.io/")
+ANON_LABEL = "com.docker.volume.anonymous"
+HEX64 = re.compile(r"[0-9a-f]{64}")
+INSPECT_TIMEOUT = 10
+BACKOFF_MAX = 60
+STABLE_RUN = 60
+
+verbose = False
+
+
+def log(msg):
+    if verbose:
+        print(f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} {msg}", file=sys.stderr, flush=True)
+
+
+def iso(time_nano):
+    secs, nanos = divmod(time_nano, 1_000_000_000)
+    return datetime.fromtimestamp(secs, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{nanos // 1000:06d}Z"
+
+
+def docker_json(*args):
+    try:
+        out = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=INSPECT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"docker {' '.join(args)} failed: {e}")
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        return json.loads(out.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def labels_from_attrs(attrs):
+    return {k: v for k, v in attrs.items()
+            if k not in NON_LABEL_ATTRS and not k.startswith(DROPPED_LABEL_PREFIXES)}
+
+
+class Logger:
+    def __init__(self, log_dir, max_bytes):
+        self.path = log_dir / "events.jsonl"
+        self.rotated = log_dir / "events.jsonl.1"
+        self.max_bytes = max_bytes
+        self.fh = open(self.path, "a", encoding="utf-8")
+        self.containers = {}
+        self.mounts = {}
+
+    def write(self, record):
+        self.fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+        self.fh.flush()
+        if self.fh.tell() >= self.max_bytes:
+            self.fh.close()
+            os.replace(self.path, self.rotated)
+            self.fh = open(self.path, "a", encoding="utf-8")
+            log(f"rotated {self.path} to {self.rotated}")
+
+    def container(self, cid):
+        if not cid:
+            return None
+        if cid in self.containers:
+            return self.containers[cid]
+        info = docker_json("container", "inspect", cid)
+        if info:
+            c = info[0]
+            labels = {k: v for k, v in (c["Config"].get("Labels") or {}).items()
+                      if not k.startswith(DROPPED_LABEL_PREFIXES)}
+            entry = {"id": cid, "name": c["Name"].lstrip("/"), "image": c["Config"]["Image"], "labels": labels}
+            log(f"container {cid[:12]} not cached; resolved by inspect")
+        else:
+            entry = {"id": cid, "name": None, "image": None, "labels": {}}
+            log(f"container {cid[:12]} not cached and inspect failed; recording null name and image")
+        self.containers[cid] = entry
+        return entry
+
+    def volume(self, name, attrs):
+        vol = {"name": name, "driver": attrs.get("driver")}
+        info = docker_json("volume", "inspect", name)
+        labels = dict((info[0].get("Labels") or {}) if info else {})
+        vol["anonymous"] = labels.pop(ANON_LABEL, None) is not None or bool(HEX64.fullmatch(name))
+        if labels:
+            vol["labels"] = labels
+        return vol
+
+    def handle(self, ev):
+        etype, action = ev.get("Type"), ev.get("Action", "")
+        actor = ev.get("Actor") or {}
+        aid, attrs = actor.get("ID", ""), actor.get("Attributes") or {}
+        rec = {"time": iso(ev["timeNano"]), "type": etype, "action": action}
+
+        if etype == "container":
+            entry = {"id": aid, "name": attrs.get("name"), "image": attrs.get("image"),
+                     "labels": labels_from_attrs(attrs)}
+            self.containers[aid] = entry
+            rec["container"] = entry
+            if "exitCode" in attrs:
+                rec["exit_code"] = int(attrs["exitCode"])
+            if "signal" in attrs:
+                rec["signal"] = attrs["signal"]
+            if action == "destroy":
+                self.containers.pop(aid, None)
+        elif etype == "volume":
+            cid = attrs.get("container")
+            if action == "mount":
+                vol = self.volume(aid, attrs)
+                vol.update({"destination": attrs.get("destination"),
+                            "read_write": attrs.get("read/write") == "true",
+                            "propagation": attrs.get("propagation") or None})
+                self.mounts[(aid, cid)] = vol
+            elif action == "unmount":
+                vol = self.mounts.pop((aid, cid), None) or self.volume(aid, attrs)
+                vol.setdefault("destination", None)
+            else:
+                vol = self.volume(aid, attrs) if action == "create" else {
+                    "name": aid, "driver": attrs.get("driver"), "anonymous": bool(HEX64.fullmatch(aid))}
+            rec["volume"] = vol
+            if cid:
+                rec["container"] = self.container(cid)
+        elif etype == "network":
+            rec["network"] = {"id": aid, "name": attrs.get("name"), "type": attrs.get("type")}
+            if attrs.get("container"):
+                rec["container"] = self.container(attrs["container"])
+        else:
+            return
+        self.write(rec)
+        log(f"{etype} {action} {aid[:12]}")
+
+
+def run(logger):
+    since = None
+    seen_at_since = set()
+    backoff = 1
+    child = None
+
+    def stop(signum, _frame):
+        log(f"signal {signum}; exiting")
+        if child and child.poll() is None:
+            child.terminate()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    while True:
+        cmd = ["docker", "events", "--format", "{{json .}}",
+               "--filter", "type=container", "--filter", "type=volume", "--filter", "type=network"]
+        cmd += [a for e in EVENTS for a in ("--filter", f"event={e}")]
+        if since is not None:
+            cmd += ["--since", f"{since // 1_000_000_000}.{since % 1_000_000_000:09d}"]
+        log(f"connecting: docker events{' since ' + iso(since) if since else ''}")
+        started = time.monotonic()
+        try:
+            child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except OSError as e:
+            log(f"cannot start docker events: {e}")
+        else:
+            log(f"connected, pid {child.pid}")
+            for line in child.stdout:
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    log(f"unparseable line: {line.strip()[:200]}")
+                    continue
+                tn = ev.get("timeNano", 0)
+                key = (ev.get("Type"), ev.get("Action"), (ev.get("Actor") or {}).get("ID"))
+                if since is not None and (tn < since or (tn == since and key in seen_at_since)):
+                    continue
+                if tn != since:
+                    since, seen_at_since = tn, set()
+                seen_at_since.add(key)
+                try:
+                    logger.handle(ev)
+                except Exception as e:  # noqa: BLE001 - one malformed event must not stop the logger
+                    log(f"failed to handle event {line.strip()[:200]}: {e!r}")
+            err = child.stderr.read().strip()
+            rc = child.wait()
+            log(f"docker events exited rc={rc}{': ' + err if err else ''}")
+        if time.monotonic() - started > STABLE_RUN:
+            backoff = 1
+        log(f"reconnecting in {backoff}s")
+        time.sleep(backoff)
+        backoff = min(backoff * 2, BACKOFF_MAX)
+
+
+def main():
+    global verbose
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("-v", "--verbose", action="store_true", help="print progress to stderr")
+    p.add_argument("--log-dir", type=Path, default=Path(os.environ.get("DOCKER_EVENTS_LOG_DIR",
+                                                                     "/var/log/docker-events")))
+    p.add_argument("--max-bytes", type=int, default=int(os.environ.get("DOCKER_EVENTS_MAX_BYTES",
+                                                                     5 * 1024 * 1024)))
+    args = p.parse_args()
+    verbose = args.verbose
+    if not args.log_dir.is_dir() or not os.access(args.log_dir, os.W_OK):
+        user = os.environ.get("USER", "connor")
+        sys.exit(f"docker-events-logger: {args.log_dir} is missing or not writable; create it with "
+                 f"sudo install -d -o {user} -g {user} -m 755 {args.log_dir}")
+    logger = Logger(args.log_dir, args.max_bytes)
+    log(f"starting; writing {logger.path}, rotating at {args.max_bytes} bytes")
+    run(logger)
+
+
+if __name__ == "__main__":
+    main()

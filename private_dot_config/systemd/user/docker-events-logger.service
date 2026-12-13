@@ -1,0 +1,12 @@
+[Unit]
+Description=Log Docker container, volume and network events to /var/log/docker-events/events.jsonl
+
+[Service]
+Type=simple
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/bin/docker-events-logger --verbose
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
