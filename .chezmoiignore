@@ -48,6 +48,7 @@ docs
 .config/ngrok
 .config/op
 .config/rclone
+.config/sharex
 .config/shodan
 .config/smithery
 .config/telegram-notify

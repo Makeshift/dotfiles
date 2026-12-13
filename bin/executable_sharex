@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# desc: Upload files to the ShareX-compatible server configured in the env file and print each direct link.
+# usage: sharex <file>...
+#   Reads SHAREX_URL (the upload endpoint) and SHAREX_TOKEN from $SHAREX_ENV, else ~/.config/sharex/env.
+set -euo pipefail
+
+(($#)) || { echo "usage: sharex <file>..." >&2; exit 2; }
+
+env_file="${SHAREX_ENV:-${HOME:-/nonexistent}/.config/sharex/env}"
+[[ -r $env_file ]] || { echo "sharex: cannot read $env_file" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$env_file"
+: "${SHAREX_URL:?sharex: SHAREX_URL is not set in $env_file}"
+: "${SHAREX_TOKEN:?sharex: SHAREX_TOKEN is not set in $env_file}"
+
+status=0
+for file in "$@"; do
+  if [[ ! -f $file || ! -r $file ]]; then
+    echo "sharex: not a readable file: $file" >&2
+    status=1
+    continue
+  fi
+  name=${file##*/}
+  # The token goes through a curl config on a pipe so it never appears in the process list.
+  if ! response=$(printf 'form-string = "token=%s"\n' "$SHAREX_TOKEN" |
+    curl -sS --fail-with-body --max-time 300 -K - \
+      -F "upload=@${file}" --form-string "file=${name}" "$SHAREX_URL"); then
+    echo "sharex: upload failed for $file: $response" >&2
+    status=1
+    continue
+  fi
+  if ! url=$(jq -er '.raw_url // .url' <<<"$response"); then
+    echo "sharex: no URL in the response for $file: $response" >&2
+    status=1
+    continue
+  fi
+  echo "$url"
+done
+exit "$status"
