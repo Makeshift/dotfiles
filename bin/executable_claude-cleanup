@@ -545,14 +545,26 @@ def run(cfg: Config, dry: bool, worktrees: bool = True) -> int:
             state[key]["held"] = hold
             continue
         state[key].pop("held", None)
-        size = e.get("size") or size_of(u.path)
-        log(cfg, f"DELETE{tag} {u.kind} {key} ({mb(size)}), idle since {fmt(u.activity)}")
+        # A runner session also has a config copy beside it, of which the trim keeps only the transcripts.
+        measured = [u.path, cfg.runner_sessions / f"{u.path.name}.claude-config"] if u.kind == "runner" else [u.path]
+        size = sum(size_of(p) for p in measured if p.exists() or p.is_symlink())
         if dry:
+            log(cfg, f"DELETE{tag} {u.kind} {key} ({mb(size)}), idle since {fmt(u.activity)}")
             continue
-        if u.kind == "runner":
-            trim_runner(cfg, u.path)
-        else:
-            remove(cfg, u.path)
+        try:
+            if u.kind == "runner":
+                trim_runner(cfg, u.path)
+            else:
+                remove(cfg, u.path)
+        except PermissionError as err:
+            # Typically files a root container wrote into a bind mount; whatever could go has gone.
+            reason = f"permission denied on {err.filename}"
+            if e.get("held") != reason:
+                log(cfg, f"HELD {u.kind} {key}: {reason}")
+            state[key]["held"] = reason
+            continue
+        size -= sum(size_of(p) for p in measured if p.exists() or p.is_symlink())
+        log(cfg, f"DELETE {u.kind} {key} ({mb(size)} freed), idle since {fmt(u.activity)}")
         record_deletion(cfg, u, size)
         deleted_paths.append(u.path)
         del state[key]

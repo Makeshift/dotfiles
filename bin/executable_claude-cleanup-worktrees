@@ -131,7 +131,7 @@ upstream_ok() {
 # 0 when any line of the file equals the path or lies beneath it.
 holds_path() { awk -v w="$2" -v d="$2/" '$0==w || index($0,d)==1 {f=1} END{exit !f}' "$1"; }
 
-removed=0 kept=0
+removed=0 kept=0 freed_kb=0
 skip() { log "keep   $wt: $*"; kept=$((kept + 1)); }
 while IFS=$'\t' read -r wt repo; do
 
@@ -164,11 +164,15 @@ while IFS=$'\t' read -r wt repo; do
   if [[ -n $branch ]]; then restore="git -C $repo worktree add $wt $branch"
   else restore="git -C $repo worktree add --detach $wt $head"; fi
 
+  progress "measuring $wt"
+  kb=$(timeout 120 du -sk -- "$wt" 2>/dev/null | cut -f1)
+  kb=${kb:-0}
   if ((dry)); then
-    log "REMOVE (dry-run) $wt [${branch:-detached $head}], idle $(( (now - last) / 3600 ))h"
-    removed=$((removed + 1))
+    log "REMOVE (dry-run) $wt [${branch:-detached $head}] ($((kb / 1024)) MB), idle $(( (now - last) / 3600 ))h"
+    removed=$((removed + 1)) freed_kb=$((freed_kb + kb))
   elif out=$(git -C "$repo" worktree remove "$wt" 2>&1); then
-    log "REMOVE $wt [${branch:-detached $head}], idle $(( (now - last) / 3600 ))h"
+    freed_kb=$((freed_kb + kb))
+    log "REMOVE $wt [${branch:-detached $head}] ($((kb / 1024)) MB), idle $(( (now - last) / 3600 ))h"
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "$repo" "$wt" "${branch:--}" "$head" "$restore" >> "$state"
     removed=$((removed + 1))
   else
@@ -176,4 +180,4 @@ while IFS=$'\t' read -r wt repo; do
   fi
 done < "$tmp/worktrees.tsv"
 
-log "worktrees: $(wc -l < "$tmp/worktrees.tsv") linked, $(grep -cxFf "$tmp/referenced.txt" "$tmp/paths.txt") referenced by sessions, $removed removed$( ((dry)) && echo ' (dry-run)'), $kept kept"
+log "worktrees: $(wc -l < "$tmp/worktrees.tsv") linked, $(grep -cxFf "$tmp/referenced.txt" "$tmp/paths.txt") referenced by sessions, $removed removed$( ((dry)) && echo ' (dry-run)') ($((freed_kb / 1024)) MB freed), $kept kept"
