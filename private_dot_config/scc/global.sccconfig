@@ -1,0 +1,15 @@
+# Added to scc's built-in lockfile list, not a replacement for it.
+--exclude-file bun.lock,bun.lockb,deno.lock,npm-shrinkwrap.json
+--exclude-file poetry.lock,uv.lock,Pipfile.lock,go.sum,Gemfile.lock,composer.lock
+--exclude-file Chart.lock,.terraform.lock.hcl,jsonnetfile.lock.json,mise.lock,devbox.lock,flake.lock
+# Every release changes these together, which drowns out real pairs in --coupling.
+--exclude-file package.json,CHANGELOG.md
+--exclude-ext map,d.ts
+--count-unsupported
+--percent
+--min-gen
+--ignore-header-comments
+# COCOMO is on by default.
+--locomo
+# Not --wide, which overrides any --format given on the command line.
+--format wide
