@@ -19,6 +19,7 @@ alias df='df -H'                               # Makes df human readable by defa
 alias less='less -r'                           # Interpret colours with less
 alias wget='wget -c --content-disposition'     # Make wget grab actual filenames
 alias lens='open-lens'                         # Lens but not the annoying paid version
+alias loc='scc'                                # Count lines of code
 
 # Override 'chezmoi cd' to go to the chezmoi dir instead of launching a new shell
 chezmoi() {
